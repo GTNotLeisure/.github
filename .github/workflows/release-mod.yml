@@ -173,12 +173,22 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
       - name: Read the published changelog
-        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        if: steps.credentials.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          gh release view --repo "$GITHUB_REPOSITORY" --json body -- "$RELEASE_TAG" |
+            jq -ej '.body | select(type == "string" and test("\\S"))' > "$RUNNER_TEMP/changelog.md"
+          sha256sum "$RUNNER_TEMP/changelog.md"
+      - name: Prepare the upload workspace
+        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ github.ref_name }}
         run: |
           chmod +x gradlew
-          gh release view "$GITHUB_REF_NAME" --json body --jq .body > "$RUNNER_TEMP/changelog.md"
+          ./gradlew --build-cache setupCIWorkspace
       - name: Upload release
         if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
         env:
