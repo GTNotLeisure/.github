@@ -1,0 +1,194 @@
+name: GTNL tagged mod release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      previous_tag:
+        type: string
+        default: ''
+      dry_run:
+        type: boolean
+        default: true
+      operation:
+        type: string
+        default: notes
+    secrets:
+      MODRINTH_TOKEN:
+        required: false
+      CURSEFORGE_TOKEN:
+        required: false
+      MAVEN_USER:
+        required: false
+      MAVEN_PASSWORD:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: gtnl-release-${{ github.repository }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name != 'dev-build'
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ github.ref_name }}
+      RELEASE_VERSION: ${{ github.ref_name }}
+      SNAPSHOT: ${{ endsWith(github.ref_name, '-snapshot') || contains(github.event.head_commit.message, '[snapshot]') }}
+      MAVEN_PUBLISHING_URL: ${{ vars.MAVEN_PUBLISHING_URL || 'https://nexus.gtnewhorizons.com/repository/releases/' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: |
+            8
+            17
+            21
+            25
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Build release artifacts
+        run: |
+          chmod +x gradlew
+          ./gradlew --build-cache setupCIWorkspace
+          ./gradlew --build-cache assemble
+      - name: Create or refresh GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" build/libs/*.jar --clobber
+          else
+            args=(--verify-tag)
+            if [[ "$SNAPSHOT" == true ]]; then args+=(--prerelease); fi
+            if [[ -f ".changelogs/$VERSION.md" ]]; then
+              args+=(--notes-file ".changelogs/$VERSION.md")
+            else
+              args+=(--generate-notes)
+            fi
+            gh release create "$VERSION" "${args[@]}" build/libs/*.jar
+          fi
+      - name: Publish to Maven when configured
+        env:
+          MAVEN_USER: ${{ secrets.MAVEN_USER }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+        run: |
+          if [[ -n "$MAVEN_USER" ]]; then
+            ./gradlew --build-cache "-PmavenPublishUrl=$MAVEN_PUBLISHING_URL" publish -x test
+          fi
+
+  notes:
+    needs: release
+    if: >-
+      !cancelled() && (needs.release.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'notes'))
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: GTNotLeisure/GTNLLib/.github/actions/release-notes@master
+        with:
+          tag: ${{ inputs.tag }}
+          previous-tag: ${{ inputs.previous_tag }}
+          dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+  platforms:
+    needs: notes
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'push' && needs.notes.result == 'success' &&
+      !endsWith(github.ref_name, '-snapshot') && !endsWith(github.ref_name, '-pre') &&
+      !contains(github.event.head_commit.message, '[snapshot]')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'verify'))
+    name: ${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Modrinth
+            property: modrinthProjectId
+            token: MODRINTH_TOKEN
+            task: modrinth
+          - platform: CurseForge
+            property: curseForgeProjectId
+            token: CURSEFORGE_TOKEN
+            task: publishCurseforge
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: Check project and credentials
+        id: credentials
+        env:
+          PROPERTY: ${{ matrix.property }}
+          TOKEN: ${{ secrets[matrix.token] }}
+          TOKEN_NAME: ${{ matrix.token }}
+        run: |
+          project=$(awk -F= -v key="$PROPERTY" '{gsub(/[[:space:]]/, "", $1); if ($1 == key) {gsub(/[[:space:]]/, "", $2); print $2}}' gradle.properties)
+          if [[ -z "$project" ]]; then
+            echo "::notice::$PROPERTY is empty. Publishing is disabled for this platform."
+            exit 0
+          fi
+          if [[ -z "$TOKEN" ]]; then
+            echo "::error::$TOKEN_NAME is missing or empty. Check organization access and repository overrides."
+            exit 1
+          fi
+          if [[ "$TOKEN_NAME" == MODRINTH_TOKEN ]]; then
+            [[ "$project" =~ ^[A-Za-z0-9_-]+$ ]]
+            curl --fail --silent --show-error --retry 2 --output /dev/null \
+              -A "GTNotLeisure/release ($GITHUB_REPOSITORY)" -H "Authorization: $TOKEN" \
+              "https://api.modrinth.com/v2/project/$project"
+          else
+            [[ "$project" =~ ^[0-9]+$ ]]
+            curl --fail --silent --show-error --retry 2 --output /dev/null \
+              -H "X-Api-Token: $TOKEN" https://minecraft.curseforge.com/api/game/versions
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v5
+        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        with:
+          distribution: zulu
+          java-version: |
+            8
+            17
+            21
+            25
+      - uses: gradle/actions/setup-gradle@v5
+        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+      - name: Read the published changelog
+        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x gradlew
+          gh release view "$GITHUB_REF_NAME" --json body --jq .body > "$RUNNER_TEMP/changelog.md"
+      - name: Upload release
+        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ github.ref_name }}
+          CHANGELOG_FILE: ${{ runner.temp }}/changelog.md
+          TOKEN: ${{ secrets[matrix.token] }}
+          TOKEN_NAME: ${{ matrix.token }}
+          TASK: ${{ matrix.task }}
+        run: |
+          export "$TOKEN_NAME=$TOKEN"
+          unset TOKEN
+          ./gradlew --build-cache "$TASK" -x test
