@@ -34,17 +34,51 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    if: >-
+      inputs.tag != 'dev-build' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'release' && github.event.action == 'published') ||
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'publish' && !inputs.dry_run))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.inspect.outputs.build }}
+    steps:
+      - name: Skip duplicate events for a tag that already has release JARs
+        id: inspect
+        uses: actions/github-script@v7
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        with:
+          retries: 3
+          script: |
+            const tag = process.env.RELEASE_TAG
+            let release
+            try {
+              release = (await github.rest.repos.getReleaseByTag({ ...context.repo, tag })).data
+            } catch (error) {
+              if (error.status !== 404 || context.eventName !== 'push') throw error
+            }
+            const uploaded = release?.assets.some(asset =>
+              asset.state === 'uploaded' && asset.name.endsWith('.jar') && asset.size > 0)
+            if (uploaded) core.notice('Release already contains JARs. Skipping duplicate publication.')
+            core.setOutput('build', !uploaded)
+
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name != 'dev-build'
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     env:
-      VERSION: ${{ github.ref_name }}
-      RELEASE_VERSION: ${{ github.ref_name }}
-      SNAPSHOT: ${{ endsWith(github.ref_name, '-snapshot') || contains(github.event.head_commit.message, '[snapshot]') }}
+      VERSION: ${{ inputs.tag }}
+      RELEASE_VERSION: ${{ inputs.tag }}
+      SNAPSHOT: ${{ endsWith(inputs.tag, '-snapshot') || contains(github.event.head_commit.message, '[snapshot]') }}
       MAVEN_PUBLISHING_URL: ${{ vars.MAVEN_PUBLISHING_URL || 'https://nexus.gtnewhorizons.com/repository/releases/' }}
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
@@ -67,7 +101,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" build/libs/*.jar --clobber
+            gh release upload "$VERSION" build/libs/*.jar
           else
             args=(--verify-tag)
             if [[ "$SNAPSHOT" == true ]]; then args+=(--prerelease); fi
@@ -108,8 +142,9 @@ jobs:
     needs: notes
     if: >-
       !cancelled() &&
-      ((github.event_name == 'push' && needs.notes.result == 'success' &&
-      !endsWith(github.ref_name, '-snapshot') && !endsWith(github.ref_name, '-pre') &&
+      ((needs.notes.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.operation == 'publish') &&
+      !github.event.release.prerelease &&
+      !endsWith(inputs.tag, '-snapshot') && !endsWith(inputs.tag, '-pre') &&
       !contains(github.event.head_commit.message, '[snapshot]')) ||
       (github.event_name == 'workflow_dispatch' && inputs.operation == 'verify'))
     name: ${{ matrix.platform }}
@@ -131,6 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.operation == 'verify' && github.sha || format('refs/tags/{0}', inputs.tag) }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
@@ -162,7 +198,7 @@ jobs:
           fi
           echo "enabled=true" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@v5
-        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        if: inputs.operation != 'verify' && steps.credentials.outputs.enabled == 'true'
         with:
           distribution: zulu
           java-version: |
@@ -171,7 +207,7 @@ jobs:
             21
             25
       - uses: gradle/actions/setup-gradle@v5
-        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        if: inputs.operation != 'verify' && steps.credentials.outputs.enabled == 'true'
       - name: Read the published changelog
         if: steps.credentials.outputs.enabled == 'true'
         env:
@@ -182,18 +218,18 @@ jobs:
             jq -ej '.body | select(type == "string" and test("\\S"))' > "$RUNNER_TEMP/changelog.md"
           sha256sum "$RUNNER_TEMP/changelog.md"
       - name: Prepare the upload workspace
-        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        if: inputs.operation != 'verify' && steps.credentials.outputs.enabled == 'true'
         env:
-          VERSION: ${{ github.ref_name }}
-          RELEASE_VERSION: ${{ github.ref_name }}
+          VERSION: ${{ inputs.tag }}
+          RELEASE_VERSION: ${{ inputs.tag }}
         run: |
           chmod +x gradlew
           ./gradlew --build-cache setupCIWorkspace
       - name: Upload release
-        if: github.event_name == 'push' && steps.credentials.outputs.enabled == 'true'
+        if: inputs.operation != 'verify' && steps.credentials.outputs.enabled == 'true'
         env:
-          VERSION: ${{ github.ref_name }}
-          RELEASE_VERSION: ${{ github.ref_name }}
+          VERSION: ${{ inputs.tag }}
+          RELEASE_VERSION: ${{ inputs.tag }}
           CHANGELOG_FILE: ${{ runner.temp }}/changelog.md
           TOKEN: ${{ secrets[matrix.token] }}
           TOKEN_NAME: ${{ matrix.token }}
