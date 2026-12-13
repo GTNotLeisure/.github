@@ -258,6 +258,7 @@ jobs:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
           PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          SYNC_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'environment' && inputs.tag == 'all' }}
         shell: python
         run: |
           import json
@@ -298,13 +299,17 @@ jobs:
                   raise SystemExit(f"Modrinth {request.method} failed (HTTP {error.code}). Check project access and version permissions.")
 
           versions = api("project/" + quote(project, safe="") + "/version")
-          matches = [v for v in versions if v["version_number"] == tag
+          sync_all = os.environ["SYNC_ALL"] == "true"
+          matches = [v for v in versions if (sync_all or v["version_number"] == tag)
                      and "forge" in v["loaders"] and settings["minecraftVersion"] in v["game_versions"]]
           if not matches:
+              if sync_all:
+                  print("No existing Forge versions for this Minecraft release.")
+                  raise SystemExit(0)
               raise SystemExit(f"No matching Forge version found for {tag}")
           for version in matches:
               path = "version/" + version["id"]
-              print(f"{path} {tag} environment {version.get('environment')} -> {target}")
+              print(f"{path} {version['version_number']} environment {version.get('environment')} -> {target}")
               if version.get("environment") == target or os.environ["PREVIEW"] == "true":
                   continue
               api(path, {"environment": target})
