@@ -238,3 +238,77 @@ jobs:
           export "$TOKEN_NAME=$TOKEN"
           unset TOKEN
           ./gradlew --build-cache "$TASK" -x test
+
+  modrinth-environment:
+    needs: platforms
+    if: >-
+      !cancelled() &&
+      ((needs.platforms.result == 'success' && inputs.operation != 'verify') ||
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'environment'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.operation == 'environment' && github.sha || format('refs/tags/{0}', inputs.tag) }}
+          persist-credentials: false
+      - name: Check and update the Modrinth version environment
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          settings = {}
+          for line in Path("gradle.properties").read_text(encoding="utf-8").splitlines():
+              key, _, value = line.partition("=")
+              settings[key.strip()] = value.strip()
+          project = settings.get("modrinthProjectId")
+          target = settings.get("modrinthEnvironment")
+          if not project or not target:
+              print("No Modrinth environment configured.")
+              raise SystemExit(0)
+          if target not in {"client_only", "client_and_server", "server_only", "client_or_server"}:
+              raise SystemExit("Invalid modrinthEnvironment")
+          tag = os.environ["RELEASE_TAG"]
+          token = os.environ["MODRINTH_TOKEN"]
+          if not token:
+              raise SystemExit("Missing MODRINTH_TOKEN")
+
+          def api(path, data=None):
+              headers = {"Authorization": token, "User-Agent": "GTNotLeisure/mod-release"}
+              body = None
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+                  body = json.dumps(data).encode("utf-8")
+              request = Request("https://api.modrinth.com/v3/" + path, data=body,
+                                headers=headers, method="GET" if body is None else "PATCH")
+              try:
+                  with urlopen(request, timeout=30) as response:
+                      return json.load(response) if response.status != 204 else None
+              except HTTPError as error:
+                  raise SystemExit(f"Modrinth {request.method} failed (HTTP {error.code}). Check project access and version permissions.")
+
+          versions = api("project/" + quote(project, safe="") + "/version")
+          matches = [v for v in versions if v["version_number"] == tag
+                     and "forge" in v["loaders"] and settings["minecraftVersion"] in v["game_versions"]]
+          if not matches:
+              raise SystemExit(f"No matching Forge version found for {tag}")
+          for version in matches:
+              path = "version/" + version["id"]
+              print(f"{path} {tag} environment {version.get('environment')} -> {target}")
+              if version.get("environment") == target or os.environ["PREVIEW"] == "true":
+                  continue
+              api(path, {"environment": target})
+              actual = api(path)
+              if actual.get("environment") != target:
+                  raise SystemExit(f"Could not verify environment for {path}")
+              print(f"Confirmed {path} environment {target}")
