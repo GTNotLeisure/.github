@@ -277,8 +277,20 @@ jobs:
           if not project or not target:
               print("No Modrinth environment configured.")
               raise SystemExit(0)
-          if target not in {"client_only", "client_and_server", "server_only", "client_or_server"}:
-              raise SystemExit("Invalid modrinthEnvironment")
+          # Modrinth version environments: https://github.com/modrinth/code/blob/main/packages/ui/src/components/project/settings/environment/environments.ts
+          environments = (
+              "client_only",
+              "client_only_server_optional",
+              "server_only",
+              "server_only_client_optional",
+              "dedicated_server_only",
+              "singleplayer_only",
+              "client_and_server",
+              "client_or_server",
+              "client_or_server_prefers_both",
+          )
+          if target not in environments:
+              raise SystemExit(f"Invalid modrinthEnvironment {target!r}. Expected one of {', '.join(environments)}.")
           tag = os.environ["RELEASE_TAG"]
           token = os.environ["MODRINTH_TOKEN"]
           if not token:
