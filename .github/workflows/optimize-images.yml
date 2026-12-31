@@ -48,10 +48,10 @@ jobs:
             ((++count))
           done < "$list"
           git diff --binary --no-ext-diff --no-renames -- '*.png' > "$RUNNER_TEMP/images.patch"
-          echo "已检查 / PNGs checked — $count" >> "$GITHUB_STEP_SUMMARY"
+          echo "PNGs checked: $count" >> "$GITHUB_STEP_SUMMARY"
           if [[ -s "$RUNNER_TEMP/images.patch" ]]; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
-            echo '压缩补丁可在构件中下载。 / Download the compression patch from the run artifacts.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Download the compression patch from the run artifacts.' >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Save the PNG patch
@@ -116,7 +116,7 @@ jobs:
           git push --force-with-lease="$target:$previous" origin "HEAD:$target"
           url=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base "$GITHUB_HEAD_REF" --head "$branch" --json url --jq '.[0].url // empty')
           if [[ -z "$url" ]]; then
-            url=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$GITHUB_HEAD_REF" --title "$subject" --body "自动压缩 PNG 图片。 / Automatic PNG compression for #$PR_NUMBER.")
+            url=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$GITHUB_HEAD_REF" --title "$subject" --body "Automatic PNG compression for #$PR_NUMBER.")
           fi
-          echo "[查看压缩 PR / Review optimized images]($url)" >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice::Compression PR — $url"
+          echo "[Review optimized images]($url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::Compression PR: $url"
