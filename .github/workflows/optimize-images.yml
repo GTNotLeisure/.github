@@ -1,0 +1,122 @@
+name: Optimize PNG images
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gtnl-png-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  optimize:
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compress tracked PNG files
+        id: compress
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ! command -v optipng >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y optipng
+          fi
+          list="$RUNNER_TEMP/png-files"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git diff --name-only --no-renames --diff-filter=AM -z "$BASE...HEAD" -- '*.png' > "$list"
+          elif git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --name-only --no-renames --diff-filter=AM -z "$BASE" HEAD -- '*.png' > "$list"
+          else
+            git ls-files -z -- '*.png' > "$list"
+          fi
+
+          count=0
+          while IFS= read -r -d '' file; do
+            [[ -f "$file" && ! -L "$file" ]] || continue
+            optipng -o7 -nc -quiet "./$file"
+            ((++count))
+          done < "$list"
+          git diff --binary --no-ext-diff --no-renames -- '*.png' > "$RUNNER_TEMP/images.patch"
+          echo "已检查 / PNGs checked — $count" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -s "$RUNNER_TEMP/images.patch" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            echo '压缩补丁可在构件中下载。 / Download the compression patch from the run artifacts.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save the PNG patch
+        id: upload
+        if: steps.compress.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: optimized-images-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/images.patch
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: optimize
+    if: >-
+      needs.optimize.outputs.artifact != '' &&
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' && !endsWith(github.head_ref, '-image-compression')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.optimize.outputs.artifact }}
+          path: ${{ runner.temp }}/compressed
+          merge-multiple: true
+
+      - name: Publish the compression branch for review
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          head="refs/heads/$GITHUB_HEAD_REF"
+          branch="$GITHUB_HEAD_REF-image-compression"
+          target="refs/heads/$branch"
+          refs=$(git ls-remote --refs origin "$head" "$target")
+          current=$(awk -v ref="$head" '$2 == ref { print $1 }' <<< "$refs")
+          previous=$(awk -v ref="$target" '$2 == ref { print $1 }' <<< "$refs")
+          if [[ "$current" != "$(git rev-parse HEAD)" ]]; then
+            echo '::notice::The source branch has moved. Skipping the stale patch.'
+            exit 0
+          fi
+          git apply --index --include='*.png' "$RUNNER_TEMP/compressed/images.patch"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          subject="Optimize PNGs for PR #$PR_NUMBER"
+          git commit -m "$subject"
+          if [[ -n "$previous" ]]; then
+            git fetch --no-tags --depth=1 origin "$target"
+            if [[ "$(git show -s --format='%ae %s' FETCH_HEAD)" != "$(git config user.email) $subject" ]]; then
+              echo '::error::The compression branch contains a non-automation commit. Leaving it untouched.'
+              exit 1
+            fi
+          fi
+          git push --force-with-lease="$target:$previous" origin "HEAD:$target"
+          url=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base "$GITHUB_HEAD_REF" --head "$branch" --json url --jq '.[0].url // empty')
+          if [[ -z "$url" ]]; then
+            url=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$GITHUB_HEAD_REF" --title "$subject" --body "自动压缩 PNG 图片。 / Automatic PNG compression for #$PR_NUMBER.")
+          fi
+          echo "[查看压缩 PR / Review optimized images]($url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::Compression PR — $url"
